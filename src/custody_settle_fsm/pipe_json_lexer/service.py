@@ -54,12 +54,31 @@ class PipeJsonLexer:
 
     def feed_slice(self, decoded: DecodedChunkSlice) -> list[LexToken]:
         """Feed a decoded character slice and collect all newly completed tokens."""
-        self._out = []
-        for span in decoded.spans:
+        out: list[LexToken] = []
+        self._out = out
+        spans = decoded.spans
+        if len(spans) == 1 and self._state == "SEEK_OPEN":
+            span = spans[0]
+            ch = span.char
+            # Per-byte streaming between frames: whitespace/BOM separators skip
+            # the full state dispatch entirely; '<' still enters the open-tag probe.
+            if ch in (" ", "\t", "\r", "\n", "﻿"):
+                self._last_char_end = span.char_index + 1
+                self._last_byte_end = span.byte_end
+                self._out = []
+                return out
+        for span in spans:
             self._step(span)
-        emitted = self._out
         self._out = []
-        return emitted
+        return out
+
+    def feed_single_span(self, span: CharSpanMapping) -> list[LexToken]:
+        """Advance the lexer by one already-decoded span without slice wrapping."""
+        out: list[LexToken] = []
+        self._out = out
+        self._step(span)
+        self._out = []
+        return out
 
     def finish(self) -> list[LexToken]:
         """Finalize stream at EOF and report any truncated or unclosed frame."""
@@ -115,7 +134,9 @@ class PipeJsonLexer:
         self._frame_chars += 1
         self._last_char_end = span.char_index + 1
         self._last_byte_end = span.byte_end
-        if len(self._frame_snippet) < 256:
+        # Hot check first: once the snippet cap is reached stop appending so the
+        # per-character cost stays a simple counter update.
+        if self._frame_chars <= 256:
             self._frame_snippet.append(span.char)
         if self._frame_chars > self._config.max_frame_chars:
             self._emit_error(

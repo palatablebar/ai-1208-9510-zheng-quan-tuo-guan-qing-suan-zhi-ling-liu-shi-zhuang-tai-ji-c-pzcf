@@ -38,6 +38,13 @@
 
 只读类消息（`BALANCE_QUERY` `35=Q`、`POSITION_INQUIRY` `35=I`、`STATUS_PING`）不进入生命周期状态变更，闭合后立即走早吐通道。
 
+### 2.1 规则世代（rule generation）版本边界
+
+- 每条清算规则同时携带单调递增的版本号 `version` 与只进不退的世代号 `rule_generation`：`publish` 新版本时二者同时 +1；`rollback` 回滚到历史版本号时，版本号可以后退，但世代号仍取 `MAX(generation)+1` 继续前进。
+- 会话开启时绑定当时的 `(bound_rule_version, bound_rule_generation)`。资金类指令的新鲜度以**世代相等**为权威裁决条件（版本号同时须相等）；因此回滚到某旧版本号后，在更早世代开启的会话依旧判定为 `STALE_RULE_VERSION`，不会因版本号重新相等而复活。
+- 只读早吐不做世代拦截：陈旧会话的余额/头寸查询依旧即时返回，但快照中的限额、费率与剩余额度一律取自**当前生效规则**，并回显当前 `rule_version` 与 `rule_generation`，绝不返回历史过期限额。
+- 每次切版/回滚对旧世代待提交帧的拦停都会写入 `quarantine_ledger`，记录 `bound_generation`、`active_generation`、绑定与生效版本号，形成可核对台账；已记账净额单（`net_vouchers`）同样留存其记账时的世代。
+
 ## 3. 十进制精度与资金守恒约定
 
 - 所有金额、费率（`fee_bps`）与账户头寸均以 `decimal.Decimal` 存储与运算，持久化层以规范化定点字符串写入 SQLite WAL。
@@ -60,7 +67,7 @@
 | `HEADROOM_EXCEEDED` | `net_debit` 超过账户实时 `available_cash` | 缓冲裁决拒绝扣款并转入隔离台账 |
 | `SINGLE_CAP_EXCEEDED` | 单笔金额超过当前规则 `single_transfer_cap` | 超额熔断并转入隔离台账 |
 | `INTRADAY_CAP_EXCEEDED` | 累计日间划拨超过当前规则 `intraday_account_cap` | 日间限额熔断并转入隔离台账 |
-| `STALE_RULE_VERSION` | 规则版本已切换或回滚，会话仍绑定旧版 | 阻断未提交划拨并隔离陈旧待提交帧 |
+| `STALE_RULE_VERSION` | 会话绑定的规则世代已被发布或回滚取代（即使回滚后版本号相同） | 阻断未提交划拨并隔离陈旧待提交帧 |
 | `OPTIMISTIC_LOCK_CONFLICT` | 提交携带的账户 `revision` 落后于数据库当前版本 | 拒绝覆盖，要求调用方刷新头寸后重试 |
 | `DUPLICATE_IDEM_CONFLICT` | 同一 `idem_key` 以不同金额或指令参数重复提交 | 保留首笔已提交划款单，隔离冲突重放帧 |
 

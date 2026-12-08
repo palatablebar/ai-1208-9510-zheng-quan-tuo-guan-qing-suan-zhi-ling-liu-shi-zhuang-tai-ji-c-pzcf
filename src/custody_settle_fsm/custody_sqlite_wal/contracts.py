@@ -43,14 +43,24 @@ class DuplicateIdempotencyConflictError(WalStoreError):
 
 
 class StaleRuleVersionError(WalStoreError):
-    """Raised when an operation attempts to commit under a superseded rule version."""
+    """Raised when an operation attempts to commit under a superseded rule generation."""
 
-    def __init__(self, session_version: int, active_version: int) -> None:
+    def __init__(
+        self,
+        session_version: int,
+        active_version: int,
+        *,
+        session_generation: int = 1,
+        active_generation: int = 1,
+    ) -> None:
         self.session_version = session_version
         self.active_version = active_version
+        self.session_generation = session_generation
+        self.active_generation = active_generation
         super().__init__(
             "STALE_RULE_VERSION",
-            f"Session rule version {session_version} superseded by active version {active_version}",
+            f"Session rule generation {session_generation} (v{session_version}) superseded by active "
+            f"generation {active_generation} (v{active_version})",
         )
 
 
@@ -68,10 +78,15 @@ class RuleVersionSnapshot:
     supported_currencies: tuple[str, ...]
     is_active: bool
     created_at: str
+    # Monotonic, never-reused boundary token: every publish AND rollback opens a
+    # new generation, so rolling back to an old version number cannot revive
+    # sessions bound to an earlier generation.
+    generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": self.version,
+            "generation": self.generation,
             "label": self.label,
             "single_transfer_cap": str(self.single_transfer_cap),
             "intraday_account_cap": str(self.intraday_account_cap),
@@ -128,12 +143,16 @@ class SessionCheckpoint:
     frames_quarantined: int
     segment_count: int
     updated_at: str
+    # Rule generation pinned when the session opened; authoritative freshness
+    # boundary across both publishes and rollbacks.
+    bound_rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "account_id": self.account_id,
             "bound_rule_version": self.bound_rule_version,
+            "bound_rule_generation": self.bound_rule_generation,
             "status": self.status,
             "bytes_consumed": self.bytes_consumed,
             "frames_committed": self.frames_committed,
@@ -164,6 +183,7 @@ class NetSettlementVoucher:
     account_revision: int
     created_at: str
     replayed: bool = False
+    rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -180,6 +200,7 @@ class NetSettlementVoucher:
             "net_amount": str(self.net_amount),
             "counterparty": self.counterparty,
             "rule_version": self.rule_version,
+            "rule_generation": self.rule_generation,
             "account_revision": self.account_revision,
             "created_at": self.created_at,
             "replayed": self.replayed,
@@ -211,6 +232,7 @@ class QuarantineRecord:
     rule_version: int
     created_at: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,6 +246,7 @@ class QuarantineRecord:
             "byte_start": self.byte_start,
             "byte_end": self.byte_end,
             "rule_version": self.rule_version,
+            "rule_generation": self.rule_generation,
             "created_at": self.created_at,
             "metadata": dict(self.metadata),
         }

@@ -33,6 +33,7 @@ class AccountHeadroomSummary:
     fee_bps: Decimal
     rule_version: int
     revision: int
+    rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,6 +48,7 @@ class AccountHeadroomSummary:
             "single_transfer_cap": str(self.single_transfer_cap),
             "fee_bps": str(self.fee_bps),
             "rule_version": self.rule_version,
+            "rule_generation": self.rule_generation,
             "revision": self.revision,
         }
 
@@ -71,6 +73,7 @@ class HeadroomVerdict:
     counterparty: str
     idem_key: str
     from_locked_reserve: bool = False
+    rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -86,6 +89,7 @@ class HeadroomVerdict:
             "available_before": str(self.available_before),
             "available_after_est": str(self.available_after_est),
             "rule_version": self.rule_version,
+            "rule_generation": self.rule_generation,
             "expected_account_revision": self.expected_account_revision,
             "counterparty": self.counterparty,
             "idem_key": self.idem_key,

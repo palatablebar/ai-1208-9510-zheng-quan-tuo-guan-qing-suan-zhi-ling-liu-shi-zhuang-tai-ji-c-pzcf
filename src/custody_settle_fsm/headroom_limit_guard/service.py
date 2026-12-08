@@ -80,12 +80,24 @@ class HeadroomLimitGuard:
     def __init__(self, wal_store: CustodyWalStore) -> None:
         self._wal = wal_store
 
-    def inspect_headroom(self, account_id: str, session_rule_version: int) -> AccountHeadroomSummary | None:
-        """Build a live read-only headroom snapshot for balance/position queries."""
+    def inspect_headroom(
+        self,
+        account_id: str,
+        session_rule_version: int | None = None,
+        *,
+        session_rule_generation: int | None = None,
+    ) -> AccountHeadroomSummary | None:
+        """Build a live read-only headroom snapshot for balance/position queries.
+
+        Read-only queries always reflect the CURRENTLY EFFECTIVE rule, even when
+        the calling session is bound to a stale generation: returning expired
+        caps would misstate remaining intraday headroom. The bound generation is
+        echoed back for audit but never used to resurrect historical limits.
+        """
         account = self._wal.get_account(account_id)
         if account is None:
             return None
-        rule = self._wal.get_rule_version(session_rule_version) or self._wal.get_active_rule()
+        rule = self._wal.get_active_rule()
         remaining_intraday = max(_ZERO, rule.intraday_account_cap - account.intraday_settled)
         return AccountHeadroomSummary(
             account_id=account.account_id,
@@ -99,6 +111,7 @@ class HeadroomLimitGuard:
             single_transfer_cap=rule.single_transfer_cap,
             fee_bps=rule.fee_bps,
             rule_version=rule.version,
+            rule_generation=rule.generation,
             revision=account.revision,
         )
 
@@ -115,6 +128,7 @@ class HeadroomLimitGuard:
         revision: int = 0,
         counterparty: str = "",
         idem_key: str = "",
+        rule_generation: int = 1,
     ) -> HeadroomVerdict:
         return HeadroomVerdict(
             approved=False,
@@ -133,6 +147,7 @@ class HeadroomLimitGuard:
             counterparty=counterparty,
             idem_key=idem_key,
             from_locked_reserve=frame.from_locked_reserve,
+            rule_generation=rule_generation,
         )
 
     def evaluate_instruction(
@@ -141,21 +156,32 @@ class HeadroomLimitGuard:
         session_rule_version: int,
         *,
         expected_revision: int | None = None,
+        session_rule_generation: int | None = None,
     ) -> HeadroomVerdict:
-        """Evaluate rule version freshness, Decimal precision, caps, and account headroom."""
+        """Evaluate rule generation freshness, Decimal precision, caps, and account headroom."""
         active_rule = self._wal.get_active_rule()
         idem_raw = frame.body.get("idem_key")
         idem_key = str(idem_raw).strip() if idem_raw else f"{frame.account_id}:{frame.cl_ord_id}:{frame.msg_type.value}"
         counterparty = str(frame.body.get("counterparty") or frame.clearing_house).strip()
 
-        if session_rule_version != active_rule.version:
+        bound_generation = (
+            session_rule_generation if session_rule_generation is not None else active_rule.generation
+        )
+        # Generation is the authoritative boundary: it advances on publish AND
+        # rollback, so a rollback to the same version number cannot un-stale a
+        # session opened under an earlier generation.
+        if session_rule_version != active_rule.version or bound_generation != active_rule.generation:
             return self._reject(
                 frame=frame,
                 reason_code="STALE_RULE_VERSION",
-                detail=f"Session bound to rule v{session_rule_version}, active rule is v{active_rule.version}",
+                detail=(
+                    f"Session bound to rule v{session_rule_version} generation {bound_generation}, "
+                    f"active rule is v{active_rule.version} generation {active_rule.generation}"
+                ),
                 rule_version=session_rule_version,
                 counterparty=counterparty,
                 idem_key=idem_key,
+                rule_generation=bound_generation,
             )
 
         account = self._wal.get_account(frame.account_id)
@@ -332,7 +358,7 @@ class HeadroomLimitGuard:
         return HeadroomVerdict(
             approved=True,
             reason_code="OK",
-            detail="Headroom, limits, and rule version verified",
+            detail="Headroom, limits, and rule generation verified",
             account_id=account.account_id,
             cl_ord_id=frame.cl_ord_id,
             currency=frame.currency,
@@ -346,4 +372,5 @@ class HeadroomLimitGuard:
             counterparty=counterparty,
             idem_key=idem_key,
             from_locked_reserve=frame.from_locked_reserve,
+            rule_generation=active_rule.generation,
         )

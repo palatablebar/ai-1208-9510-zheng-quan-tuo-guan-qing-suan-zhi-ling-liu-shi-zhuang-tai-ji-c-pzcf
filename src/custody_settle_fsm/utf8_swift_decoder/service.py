@@ -14,6 +14,22 @@ from .contracts import (
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 
+_EMPTY_SLICE: "DecodedChunkSlice | None" = None
+
+
+def _empty_slice() -> "DecodedChunkSlice":
+    global _EMPTY_SLICE
+    if _EMPTY_SLICE is None:
+        _EMPTY_SLICE = DecodedChunkSlice(
+            text="",
+            char_start=0,
+            char_end=0,
+            spans=(),
+            diagnostics=(),
+            bom_stripped=False,
+        )
+    return _EMPTY_SLICE
+
 
 def _expected_utf8_len(lead: int) -> int:
     if lead < 0x80:
@@ -67,6 +83,30 @@ class SwiftUtf8Decoder:
             finalized=self._finalized,
         )
 
+    def has_pending_multibyte(self) -> bool:
+        """True while an incomplete UTF-8 lead sequence or BOM probe is buffered."""
+        return bool(self._pending) or not self._bom_resolved
+
+    def emit_ascii_span(self, byte_val: int) -> CharSpanMapping | None:
+        """Decode one guaranteed-ASCII byte directly, bypassing slice allocation.
+
+        Caller must first check has_pending_multibyte() is False and byte_val < 0x80.
+        Mirrors the bookkeeping of the generic feed() fast path exactly.
+        """
+        if self._finalized or byte_val >= 0x80 or self._pending or not self._bom_resolved:
+            return None
+        byte_start = self._bytes_received
+        self._bytes_received += 1
+        mapping = CharSpanMapping(
+            char_index=self._chars_emitted,
+            char=chr(byte_val),
+            byte_start=byte_start,
+            byte_end=byte_start + 1,
+        )
+        self._chars_emitted += 1
+        self._recent_spans.append(mapping)
+        return mapping
+
     def lookup_byte_span(self, char_start: int, char_end: int) -> tuple[int, int] | None:
         """Resolve exact original byte bounds [byte_start, byte_end) for a decoded char range."""
         if char_end <= char_start or not self._recent_spans:
@@ -84,21 +124,40 @@ class SwiftUtf8Decoder:
         if self._finalized:
             raise RuntimeError("SwiftUtf8Decoder has already been finalized")
         raw = bytes(chunk)
+        if not raw:
+            return _empty_slice()
+        # Hottest streaming case: BOM resolved, no pending multibyte sequence,
+        # single ASCII byte. Skip all probe/list setup and return directly.
+        if (
+            self._bom_resolved
+            and not self._pending
+            and len(raw) == 1
+            and raw[0] < 0x80
+        ):
+            byte_start = self._bytes_received
+            self._bytes_received += 1
+            ch = chr(raw[0])
+            mapping = CharSpanMapping(
+                char_index=self._chars_emitted,
+                char=ch,
+                byte_start=byte_start,
+                byte_end=byte_start + 1,
+            )
+            self._chars_emitted += 1
+            self._recent_spans.append(mapping)
+            return DecodedChunkSlice(
+                text=ch,
+                char_start=mapping.char_index,
+                char_end=mapping.char_index + 1,
+                spans=(mapping,),
+                diagnostics=(),
+                bom_stripped=False,
+            )
         slice_char_start = self._chars_emitted
         chars: list[str] = []
         spans: list[CharSpanMapping] = []
         diagnostics: list[ByteRecoveryDiagnostic] = []
         bom_stripped_here = False
-
-        if not raw:
-            return DecodedChunkSlice(
-                text="",
-                char_start=slice_char_start,
-                char_end=self._chars_emitted,
-                spans=(),
-                diagnostics=(),
-                bom_stripped=False,
-            )
 
         offset = 0
         if not self._bom_resolved:
@@ -123,7 +182,17 @@ class SwiftUtf8Decoder:
             stream_start_byte = self._bytes_received
             rem = raw[offset:]
             self._bytes_received += len(rem)
-            self._process_stream_bytes(rem, stream_start_byte, chars, spans, diagnostics, final=False)
+            # Hot fast path: a single ASCII byte with no pending multibyte
+            # sequence and BOM already resolved needs no generic scan at all.
+            # This is the dominant case for byte-by-byte FIX-JSON streaming.
+            if (
+                len(rem) == 1
+                and not self._pending
+                and rem[0] < 0x80
+            ):
+                self._emit_char(chr(rem[0]), stream_start_byte, stream_start_byte + 1, chars, spans)
+            else:
+                self._process_stream_bytes(rem, stream_start_byte, chars, spans, diagnostics, final=False)
 
         return DecodedChunkSlice(
             text="".join(chars),

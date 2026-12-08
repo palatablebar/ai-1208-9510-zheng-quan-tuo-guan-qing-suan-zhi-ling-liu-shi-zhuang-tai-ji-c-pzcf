@@ -44,6 +44,7 @@ class _SessionPipeline:
     session_id: str
     account_id: str
     bound_rule_version: int
+    bound_rule_generation: int
     decoder: SwiftUtf8Decoder
     lexer: PipeJsonLexer
     fsm: SettlementFlowFsm
@@ -144,6 +145,7 @@ class CustodyClearingCoordinator:
                 session_id=env.session_id,
                 account_id=env.account_id,
                 bound_rule_version=env.bound_rule_version,
+                bound_rule_generation=env.bound_rule_generation,
                 decoder=SwiftUtf8Decoder(self._decoder_cfg),
                 lexer=PipeJsonLexer(self._lexer_cfg),
                 fsm=SettlementFlowFsm(env.account_id, rule),
@@ -160,6 +162,7 @@ class CustodyClearingCoordinator:
                     session_id=pipe.session_id,
                     fault=outcome.fault,
                     rule_version=pipe.bound_rule_version,
+                    rule_generation=pipe.bound_rule_generation,
                 )
                 pipe.frames_quarantined += 1
                 events.append(
@@ -174,6 +177,7 @@ class CustodyClearingCoordinator:
                         reason_code=outcome.fault.reason_code,
                         detail=outcome.fault.detail,
                         quarantine=rec,
+                        rule_generation=pipe.bound_rule_generation,
                     )
                 )
                 continue
@@ -185,6 +189,7 @@ class CustodyClearingCoordinator:
                     session_id=pipe.session_id,
                     bound_rule_version=pipe.bound_rule_version,
                     frame=frame,
+                    bound_rule_generation=pipe.bound_rule_generation,
                 )
                 if not ev.accepted:
                     pipe.frames_quarantined += 1
@@ -194,6 +199,7 @@ class CustodyClearingCoordinator:
                 session_id=pipe.session_id,
                 bound_rule_version=pipe.bound_rule_version,
                 frame=frame,
+                bound_rule_generation=pipe.bound_rule_generation,
             )
             if ev.should_confirm_fsm:
                 pipe.fsm.confirm_transition(frame.account_id, frame.cl_ord_id, frame.target_state)
@@ -210,15 +216,44 @@ class CustodyClearingCoordinator:
             pipe = self._pipelines.get(session_id)
             if pipe is None:
                 raise KeyError(f"Unknown session {session_id}")
-            self._intake.push_chunk(session_id, chunk)
-            drained = self._intake.drain_chunk(session_id)
-            if not drained.data:
+            raw = bytes(chunk)
+            admitted = len(raw)
+            if admitted == 0:
                 return []
-            decoded = pipe.decoder.feed(drained.data)
-            if decoded.diagnostics:
-                pipe.diagnostics.extend(decoded.diagnostics)
-            tokens = pipe.lexer.feed_slice(decoded)
-            return self._consume_lex_tokens(pipe, tokens)
+            if admitted == 1:
+                # Per-byte hot path: book the byte against the bounded quota and
+                # stale-generation policy without any buffer/envelope allocation.
+                self._intake.account_direct_bytes(session_id, 1)
+                b0 = raw[0]
+                # Inline the decoder's ASCII fast path when no multibyte sequence
+                # is pending: skip the DecodedChunkSlice/tuple allocation entirely
+                # and hand the single span straight to the lexer.
+                if b0 < 0x80 and not pipe.decoder.has_pending_multibyte():
+                    span = pipe.decoder.emit_ascii_span(b0)
+                    if span is not None:
+                        try:
+                            tokens = pipe.lexer.feed_single_span(span)
+                            return self._consume_lex_tokens(pipe, tokens)
+                        finally:
+                            # Byte fully consumed through the pipeline: free quota.
+                            self._intake.release_inflight_bytes(session_id, 1)
+                    self._intake.release_inflight_bytes(session_id, 1)
+                    return []
+            else:
+                # Larger chunks still go through the copy-free direct admission
+                # envelope, preserving the public intake drain contract.
+                drained = self._intake.admit_direct_chunk(session_id, raw)
+                raw = drained.data
+            try:
+                decoded = pipe.decoder.feed(raw)
+                if decoded.diagnostics:
+                    pipe.diagnostics.extend(decoded.diagnostics)
+                tokens = pipe.lexer.feed_slice(decoded)
+                return self._consume_lex_tokens(pipe, tokens)
+            finally:
+                # All admitted bytes have entered the decoder; any incomplete
+                # multibyte tail is tracked inside the decoder, not the quota.
+                self._intake.release_inflight_bytes(session_id, admitted)
 
     def flush_staged(self, session_id: str) -> list[ClearingDispatchEvent]:
         """Validate and commit staged mutating frames for a session."""
@@ -304,6 +339,7 @@ class CustodyClearingCoordinator:
             blocked = self._policy.invalidate_stale_buffers(new_rule.version)
             return {
                 "active_rule": new_rule.to_dict(),
+                "active_rule_generation": new_rule.generation,
                 "stale_sessions": stale_sessions,
                 "blocked_staged_frames": [ev.to_dict() for ev in blocked],
             }
@@ -315,13 +351,19 @@ class CustodyClearingCoordinator:
             blocked = self._policy.invalidate_stale_buffers(active_rule.version)
             return {
                 "active_rule": active_rule.to_dict(),
+                "active_rule_generation": active_rule.generation,
+                "rolled_back_to_version": target_version,
                 "stale_sessions": stale_sessions,
                 "blocked_staged_frames": [ev.to_dict() for ev in blocked],
             }
 
     def inspect_account(self, account_id: str) -> AccountHeadroomSummary | None:
         active = self._wal.get_active_rule()
-        return self._guard.inspect_headroom(account_id, active.version)
+        return self._guard.inspect_headroom(
+            account_id,
+            active.version,
+            session_rule_generation=active.generation,
+        )
 
     def list_accounts(self) -> list[CustodyAccountSnapshot]:
         return self._wal.list_accounts()

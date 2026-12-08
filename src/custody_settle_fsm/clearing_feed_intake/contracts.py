@@ -55,12 +55,14 @@ class SessionEnvelope:
     total_bytes_drained: int
     backpressure_active: bool
     stale_version: bool
+    bound_rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "account_id": self.account_id,
             "bound_rule_version": self.bound_rule_version,
+            "bound_rule_generation": self.bound_rule_generation,
             "status": self.status,
             "buffered_bytes": self.buffered_bytes,
             "total_bytes_in": self.total_bytes_in,
@@ -80,3 +82,4 @@ class IntakeDrainChunk:
     data: bytes
     stream_byte_offset: int
     stale_version: bool
+    bound_rule_generation: int = 1

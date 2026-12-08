@@ -54,13 +54,16 @@ class TransferBufferPolicy:
         session_id: str,
         bound_rule_version: int,
         frame: ParsedInstructionFrame,
+        bound_rule_generation: int | None = None,
     ) -> ClearingDispatchEvent:
         """Hold a closed mutating frame in the bounded validation buffer before commit."""
+        generation = bound_rule_generation or self._wal.get_active_rule().generation
         if frame.is_readonly:
             return self.arbitrate_frame(
                 session_id=session_id,
                 bound_rule_version=bound_rule_version,
                 frame=frame,
+                bound_rule_generation=generation,
             )
         with self._lock:
             queue = self._pending.setdefault(session_id, [])
@@ -72,6 +75,7 @@ class TransferBufferPolicy:
                     rule_version=bound_rule_version,
                     reason_code="PENDING_BUFFER_FULL",
                     detail=f"Session pending buffer reached limit {self._config.max_pending_frames_per_session}",
+                    rule_generation=generation,
                 )
                 return ClearingDispatchEvent(
                     lane=DispatchLane.QUARANTINED,
@@ -84,12 +88,14 @@ class TransferBufferPolicy:
                     reason_code="PENDING_BUFFER_FULL",
                     detail=record.detail,
                     quarantine=record,
+                    rule_generation=generation,
                 )
             queue.append(
                 BufferedTransferEntry(
                     session_id=session_id,
                     bound_rule_version=bound_rule_version,
                     frame=frame,
+                    bound_rule_generation=generation,
                 )
             )
         return ClearingDispatchEvent(
@@ -103,21 +109,29 @@ class TransferBufferPolicy:
             reason_code="STAGED_FOR_VALIDATION",
             detail="Mutating frame buffered awaiting atomic headroom validation",
             should_confirm_fsm=False,
+            rule_generation=generation,
         )
 
     def invalidate_stale_buffers(self, active_version: int) -> list[ClearingDispatchEvent]:
-        """Evict and quarantine all uncommitted frames whose rule version is superseded."""
+        """Evict and quarantine all uncommitted frames whose rule generation is superseded.
+
+        Generation (not version number) is the boundary, so frames stay blocked
+        after a rollback even if the active version number matches their bound one.
+        """
         blocked_events: list[ClearingDispatchEvent] = []
         with self._lock:
+            active_generation = self._wal.get_active_rule().generation
             for sid in list(self._pending):
                 remaining: list[BufferedTransferEntry] = []
                 for entry in self._pending[sid]:
-                    if entry.bound_rule_version != active_version:
+                    if entry.bound_rule_generation != active_generation:
                         rec = self._vault.quarantine_stale_buffered_frame(
                             session_id=sid,
                             frame=entry.frame,
                             bound_version=entry.bound_rule_version,
                             active_version=active_version,
+                            bound_generation=entry.bound_rule_generation,
+                            active_generation=active_generation,
                         )
                         blocked_events.append(
                             ClearingDispatchEvent(
@@ -131,6 +145,7 @@ class TransferBufferPolicy:
                                 reason_code="STALE_RULE_VERSION",
                                 detail=rec.detail,
                                 quarantine=rec,
+                                rule_generation=entry.bound_rule_generation,
                             )
                         )
                     else:
@@ -152,6 +167,7 @@ class TransferBufferPolicy:
                     session_id=entry.session_id,
                     bound_rule_version=entry.bound_rule_version,
                     frame=entry.frame,
+                    bound_rule_generation=entry.bound_rule_generation,
                 )
             )
         return events
@@ -162,10 +178,18 @@ class TransferBufferPolicy:
         session_id: str,
         bound_rule_version: int,
         frame: ParsedInstructionFrame,
+        bound_rule_generation: int | None = None,
     ) -> ClearingDispatchEvent:
         """Early-emit read-only queries; fully validate and atomically commit monetary frames."""
+        generation = bound_rule_generation or self._wal.get_active_rule().generation
         if frame.is_readonly:
-            snapshot = self._guard.inspect_headroom(frame.account_id, bound_rule_version)
+            # Read-only queries bypass the write buffer AND any stale-generation
+            # gating: they always return the live, currently effective headroom.
+            snapshot = self._guard.inspect_headroom(
+                frame.account_id,
+                bound_rule_version,
+                session_rule_generation=generation,
+            )
             if snapshot is None:
                 rec = self._vault.quarantine_conflict_replay(
                     session_id=session_id,
@@ -174,6 +198,7 @@ class TransferBufferPolicy:
                     rule_version=bound_rule_version,
                     reason_code="ACCOUNT_NOT_FOUND",
                     detail=f"Balance query for unknown custody account {frame.account_id}",
+                    rule_generation=generation,
                 )
                 return ClearingDispatchEvent(
                     lane=DispatchLane.QUARANTINED,
@@ -186,6 +211,7 @@ class TransferBufferPolicy:
                     reason_code="ACCOUNT_NOT_FOUND",
                     detail=rec.detail,
                     quarantine=rec,
+                    rule_generation=generation,
                 )
             return ClearingDispatchEvent(
                 lane=DispatchLane.EARLY_EMIT,
@@ -198,9 +224,14 @@ class TransferBufferPolicy:
                 reason_code="EARLY_EMIT_OK",
                 detail="Read-only headroom query emitted immediately without write buffering",
                 headroom_snapshot=snapshot,
+                rule_generation=snapshot.rule_generation,
             )
 
-        verdict = self._guard.evaluate_instruction(frame, bound_rule_version)
+        verdict = self._guard.evaluate_instruction(
+            frame,
+            bound_rule_version,
+            session_rule_generation=generation,
+        )
         if not verdict.approved:
             rec = self._vault.quarantine_rejected_frame(
                 session_id=session_id,
@@ -223,10 +254,15 @@ class TransferBufferPolicy:
                 reason_code=verdict.reason_code,
                 detail=verdict.detail,
                 quarantine=rec,
+                rule_generation=generation,
             )
 
         if frame.msg_type == InstructionType.PRECHECK:
-            snap = self._guard.inspect_headroom(frame.account_id, bound_rule_version)
+            snap = self._guard.inspect_headroom(
+                frame.account_id,
+                bound_rule_version,
+                session_rule_generation=generation,
+            )
             return ClearingDispatchEvent(
                 lane=DispatchLane.BUFFERED_COMMIT,
                 session_id=session_id,
@@ -239,6 +275,7 @@ class TransferBufferPolicy:
                 detail=f"Precheck verified net debit {verdict.net_amount} within headroom",
                 headroom_snapshot=snap,
                 should_confirm_fsm=True,
+                rule_generation=verdict.rule_generation,
             )
 
         try:
@@ -256,6 +293,7 @@ class TransferBufferPolicy:
                 bound_rule_version=bound_rule_version,
                 expected_revision=verdict.expected_account_revision,
                 from_locked_reserve=verdict.from_locked_reserve,
+                bound_rule_generation=generation,
             )
         except DuplicateIdempotencyConflictError as exc:
             rec = self._vault.quarantine_conflict_replay(
@@ -265,6 +303,7 @@ class TransferBufferPolicy:
                 rule_version=bound_rule_version,
                 reason_code=exc.reason_code,
                 detail=exc.message,
+                rule_generation=generation,
             )
             return ClearingDispatchEvent(
                 lane=DispatchLane.QUARANTINED,
@@ -277,6 +316,7 @@ class TransferBufferPolicy:
                 reason_code=exc.reason_code,
                 detail=exc.message,
                 quarantine=rec,
+                rule_generation=generation,
             )
         except (StaleRuleVersionError, OptimisticLockConflictError, WalStoreError) as exc:
             rec = self._vault.quarantine_conflict_replay(
@@ -286,6 +326,7 @@ class TransferBufferPolicy:
                 rule_version=bound_rule_version,
                 reason_code=exc.reason_code,
                 detail=exc.message,
+                rule_generation=generation,
             )
             lane = (
                 DispatchLane.STALE_BLOCKED
@@ -303,6 +344,7 @@ class TransferBufferPolicy:
                 reason_code=exc.reason_code,
                 detail=exc.message,
                 quarantine=rec,
+                rule_generation=generation,
             )
 
         return ClearingDispatchEvent(
@@ -318,4 +360,5 @@ class TransferBufferPolicy:
             voucher=voucher,
             replayed=voucher.replayed,
             should_confirm_fsm=not voucher.replayed,
+            rule_generation=voucher.rule_generation,
         )

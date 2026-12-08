@@ -41,7 +41,9 @@
 | 分段清算导出流夹杂重复批次头帧 | 重复批次头被当成非法指令污染状态机 | 显式识别 `BATCH_HEADER` (`35=0`) 帧并累加分段计数后剔除 | `src/custody_settle_fsm/settlement_flow_fsm/service.py` | `tests/test_settlement_flow_fsm.py` |
 | 非法状态跳跃或超深嵌套 JSON 报文 | 跳过预审/锁定直接划拨或递归爆栈 | 显式有限转移表校验生命周期，词法层实时追踪嵌套深度上限 | `src/custody_settle_fsm/settlement_flow_fsm/service.py` | `tests/test_settlement_flow_fsm.py` |
 | EOF 截断半帧或未闭合标签 | 半包金额误记账或阻断同流后续报文 | 仅闭合帧可进入记账；EOF 残帧落隔离库，流中缺闭合符时重同步至下个 `<MSG` | `src/custody_settle_fsm/invalid_instr_vault/service.py` | `tests/test_invalid_instr_vault.py` |
-| 规则切版或回滚时存在旧版会话待提交帧 | 按过期费率或旧限额放行高风险划拨 | 会话绑定规则版本，切版/回滚即标记陈旧并冻结隔离全部旧版待提交帧 | `src/custody_settle_fsm/transfer_buffer_policy/service.py` | `tests/test_transfer_buffer_policy.py` |
+| 规则切版或回滚时存在旧版会话待提交帧 | 按过期费率或旧限额放行高风险划拨 | 规则版本号之外另设单调递增、只进不退的 `rule_generation`（世代）：发布与回滚都开启新世代；会话绑定开启时的世代，新鲜度以世代裁决，回滚到同版本号也无法复活旧会话；旧世代待提交帧冻结隔离 | `src/custody_settle_fsm/transfer_buffer_policy/service.py`、`src/custody_settle_fsm/custody_sqlite_wal/service.py` | `tests/test_rule_generation_rollback.py` |
+| 陈旧会话发起只读余额/头寸查询 | 早吐通道回退到历史规则，返回已失效限额 | 只读查询绕过写缓冲与世代闸门，始终读取当前生效规则的实时限额，并在快照中回显当前 `rule_version`/`rule_generation` 供核对 | `src/custody_settle_fsm/headroom_limit_guard/service.py` | `tests/test_readonly_early_emit_freshness.py` |
+| 单字节逐字节推流相对整包吞吐坍缩 | 每字节触发 SQLite 规则往返与多次缓冲拷贝，吞吐仅整包约十分之一 | active 规则与活动世代进程内缓存（切版即失效）；协调器零拷贝快速路径直接把字节送入解码器，逐字节 ASCII 内联出 span；在途字节与物理缓冲共用同一硬背压配额 | `src/custody_settle_fsm/coordinator.py`、`src/custody_settle_fsm/clearing_feed_intake/service.py`、`src/custody_settle_fsm/utf8_swift_decoder/service.py` | `tests/test_byte_split_performance.py` |
 | 并发修订冲突或网络重试重复提交 | 陈旧提交覆盖新头寸或同一划拨双重扣款 | SQLite WAL 事务内基于 `revision` 乐观锁更新并校验 `idem_key` 幂等摘要 | `src/custody_settle_fsm/custody_sqlite_wal/service.py` | `tests/test_custody_sqlite_wal.py` |
 
 ## 5. 性能、有界内存与运行隔离约定

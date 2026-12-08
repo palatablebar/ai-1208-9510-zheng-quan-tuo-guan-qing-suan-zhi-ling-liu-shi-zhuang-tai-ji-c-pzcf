@@ -50,6 +50,7 @@ class InvalidInstrVault:
         session_id: str,
         fault: FsmFaultEvent,
         rule_version: int,
+        rule_generation: int | None = None,
     ) -> tuple[QuarantineRecord, ResyncDirective]:
         """Persist a lexer/FSM fault event and return a stream resync directive."""
         meta = dict(fault.metadata)
@@ -66,6 +67,7 @@ class InvalidInstrVault:
             byte_end=fault.byte_end,
             rule_version=rule_version,
             metadata=meta,
+            rule_generation=rule_generation,
         )
         self._register_memory(record)
         directive = ResyncDirective(
@@ -107,6 +109,7 @@ class InvalidInstrVault:
             byte_end=frame.byte_end,
             rule_version=verdict.rule_version,
             metadata=meta,
+            rule_generation=verdict.rule_generation,
         )
         self._register_memory(record)
         return record
@@ -118,9 +121,16 @@ class InvalidInstrVault:
         frame: ParsedInstructionFrame,
         bound_version: int,
         active_version: int,
+        bound_generation: int | None = None,
+        active_generation: int | None = None,
     ) -> QuarantineRecord:
-        """Quarantine an uncommitted buffered frame invalidated by a rule version switch."""
-        detail = f"Buffered frame invalidated by rule switch: session v{bound_version} != active v{active_version}"
+        """Quarantine an uncommitted buffered frame invalidated by a rule generation switch."""
+        b_gen = bound_generation if bound_generation is not None else 1
+        a_gen = active_generation if active_generation is not None else b_gen
+        detail = (
+            f"Buffered frame invalidated by rule switch: session v{bound_version} generation {b_gen} "
+            f"!= active v{active_version} generation {a_gen}"
+        )
         snippet = f"STALE|{frame.msg_type.value}|{frame.account_id}|{frame.cl_ord_id}"
         record = self._wal.record_quarantine(
             session_id=session_id,
@@ -132,7 +142,13 @@ class InvalidInstrVault:
             byte_start=frame.byte_start,
             byte_end=frame.byte_end,
             rule_version=bound_version,
-            metadata={"bound_version": bound_version, "active_version": active_version},
+            metadata={
+                "bound_version": bound_version,
+                "active_version": active_version,
+                "bound_generation": b_gen,
+                "active_generation": a_gen,
+            },
+            rule_generation=b_gen,
         )
         self._register_memory(record)
         return record
@@ -146,6 +162,7 @@ class InvalidInstrVault:
         rule_version: int,
         reason_code: str,
         detail: str,
+        rule_generation: int | None = None,
     ) -> QuarantineRecord:
         """Quarantine a duplicate idempotency conflict or WAL commit rejection."""
         snippet = f"CONFLICT|{frame.msg_type.value}|{frame.cl_ord_id}|idem={idem_key}"
@@ -160,6 +177,7 @@ class InvalidInstrVault:
             byte_end=frame.byte_end,
             rule_version=rule_version,
             metadata={"idem_key": idem_key, "msg_type": frame.msg_type.value},
+            rule_generation=rule_generation,
         )
         self._register_memory(record)
         return record

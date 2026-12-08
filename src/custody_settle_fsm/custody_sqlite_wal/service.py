@@ -43,6 +43,11 @@ class CustodyWalStore:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # In-process cache of the active rule. Rule writes (publish/rollback) are
+        # the only mutation path and they invalidate the cache, so per-byte hot
+        # paths never pay a SQLite round-trip for the same rule twice.
+        self._active_rule_cache: RuleVersionSnapshot | None = None
+        self._rule_cache: dict[int, RuleVersionSnapshot] = {}
         self._configure_wal()
         self._init_schema()
         self._ensure_baseline_rule()
@@ -62,10 +67,15 @@ class CustodyWalStore:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
 
+    def _column_exists(self, table: str, column: str) -> bool:
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return any(str(r["name"]) == column for r in rows)
+
     def _init_schema(self) -> None:
         schema_sql = """
         CREATE TABLE IF NOT EXISTS rule_versions (
             version INTEGER PRIMARY KEY,
+            generation INTEGER NOT NULL DEFAULT 1,
             label TEXT NOT NULL,
             single_transfer_cap TEXT NOT NULL,
             intraday_account_cap TEXT NOT NULL,
@@ -90,6 +100,7 @@ class CustodyWalStore:
             session_id TEXT PRIMARY KEY,
             account_id TEXT NOT NULL,
             bound_rule_version INTEGER NOT NULL,
+            bound_rule_generation INTEGER NOT NULL DEFAULT 1,
             status TEXT NOT NULL,
             bytes_consumed INTEGER NOT NULL,
             frames_committed INTEGER NOT NULL,
@@ -112,6 +123,7 @@ class CustodyWalStore:
             net_amount TEXT NOT NULL,
             counterparty TEXT NOT NULL,
             rule_version INTEGER NOT NULL,
+            rule_generation INTEGER NOT NULL DEFAULT 1,
             account_revision INTEGER NOT NULL,
             created_at TEXT NOT NULL
         );
@@ -126,6 +138,7 @@ class CustodyWalStore:
             byte_start INTEGER NOT NULL,
             byte_end INTEGER NOT NULL,
             rule_version INTEGER NOT NULL,
+            rule_generation INTEGER NOT NULL DEFAULT 1,
             metadata_json TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
@@ -134,6 +147,21 @@ class CustodyWalStore:
         """
         with self._lock:
             self._conn.executescript(schema_sql)
+            # Migrate pre-generation databases: existing rows belong to generation 1.
+            if not self._column_exists("rule_versions", "generation"):
+                self._conn.execute("ALTER TABLE rule_versions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
+            if not self._column_exists("session_checkpoints", "bound_rule_generation"):
+                self._conn.execute(
+                    "ALTER TABLE session_checkpoints ADD COLUMN bound_rule_generation INTEGER NOT NULL DEFAULT 1"
+                )
+            if not self._column_exists("net_vouchers", "rule_generation"):
+                self._conn.execute(
+                    "ALTER TABLE net_vouchers ADD COLUMN rule_generation INTEGER NOT NULL DEFAULT 1"
+                )
+            if not self._column_exists("quarantine_ledger", "rule_generation"):
+                self._conn.execute(
+                    "ALTER TABLE quarantine_ledger ADD COLUMN rule_generation INTEGER NOT NULL DEFAULT 1"
+                )
             self._conn.commit()
 
     def _ensure_baseline_rule(self) -> None:
@@ -143,13 +171,12 @@ class CustodyWalStore:
                 self._conn.execute(
                     """
                     INSERT INTO rule_versions (
-                        version, label, single_transfer_cap, intraday_account_cap,
+                        version, generation, label, single_transfer_cap, intraday_account_cap,
                         fee_bps, small_ticket_direct_limit, allow_direct_transfer,
                         supported_currencies, is_active, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ) VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
-                        1,
                         "baseline-intraday-v1",
                         "5000000.00",
                         "20000000.00",
@@ -161,10 +188,21 @@ class CustodyWalStore:
                     ),
                 )
                 self._conn.commit()
+            self._active_rule_cache = None
+            self._rule_cache.clear()
+
+    def _invalidate_rule_cache(self) -> None:
+        self._active_rule_cache = None
+        self._rule_cache.clear()
 
     def _row_to_rule(self, row: sqlite3.Row) -> RuleVersionSnapshot:
+        try:
+            generation = int(row["generation"])
+        except (IndexError, KeyError):
+            generation = 1
         return RuleVersionSnapshot(
             version=int(row["version"]),
+            generation=generation,
             label=str(row["label"]),
             single_transfer_cap=Decimal(str(row["single_transfer_cap"])),
             intraday_account_cap=Decimal(str(row["intraday_account_cap"])),
@@ -189,6 +227,10 @@ class CustodyWalStore:
         )
 
     def _row_to_voucher(self, row: sqlite3.Row, *, replayed: bool = False) -> NetSettlementVoucher:
+        try:
+            rule_generation = int(row["rule_generation"])
+        except (IndexError, KeyError):
+            rule_generation = 1
         return NetSettlementVoucher(
             voucher_id=str(row["voucher_id"]),
             idem_key=str(row["idem_key"]),
@@ -207,21 +249,35 @@ class CustodyWalStore:
             account_revision=int(row["account_revision"]),
             created_at=str(row["created_at"]),
             replayed=replayed,
+            rule_generation=rule_generation,
         )
 
     def get_active_rule(self) -> RuleVersionSnapshot:
         with self._lock:
+            cached = self._active_rule_cache
+            if cached is not None:
+                return cached
             row = self._conn.execute(
-                "SELECT * FROM rule_versions WHERE is_active = 1 ORDER BY version DESC LIMIT 1"
+                "SELECT * FROM rule_versions WHERE is_active = 1 ORDER BY generation DESC, version DESC LIMIT 1"
             ).fetchone()
             if row is None:
                 raise WalStoreError("NO_ACTIVE_RULE", "No active rule version exists in WAL store")
-            return self._row_to_rule(row)
+            snapshot = self._row_to_rule(row)
+            self._active_rule_cache = snapshot
+            self._rule_cache[snapshot.version] = snapshot
+            return snapshot
 
     def get_rule_version(self, version: int) -> RuleVersionSnapshot | None:
         with self._lock:
+            cached = self._rule_cache.get(version)
+            if cached is not None:
+                return cached
             row = self._conn.execute("SELECT * FROM rule_versions WHERE version = ?", (version,)).fetchone()
-            return self._row_to_rule(row) if row is not None else None
+            if row is None:
+                return None
+            snapshot = self._row_to_rule(row)
+            self._rule_cache[version] = snapshot
+            return snapshot
 
     def list_rule_versions(self) -> list[RuleVersionSnapshot]:
         with self._lock:
@@ -245,19 +301,23 @@ class CustodyWalStore:
             raise WalStoreError("INVALID_FEE_BPS", "Fee basis points cannot be negative")
         now = _utc_now()
         with self._lock:
-            cur = self._conn.execute("SELECT COALESCE(MAX(version), 0) AS max_ver FROM rule_versions").fetchone()
+            cur = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_ver, COALESCE(MAX(generation), 0) AS max_gen FROM rule_versions"
+            ).fetchone()
             next_ver = int(cur["max_ver"]) + 1
+            next_gen = int(cur["max_gen"]) + 1
             self._conn.execute("UPDATE rule_versions SET is_active = 0 WHERE is_active = 1")
             self._conn.execute(
                 """
                 INSERT INTO rule_versions (
-                    version, label, single_transfer_cap, intraday_account_cap,
+                    version, generation, label, single_transfer_cap, intraday_account_cap,
                     fee_bps, small_ticket_direct_limit, allow_direct_transfer,
                     supported_currencies, is_active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     next_ver,
+                    next_gen,
                     label,
                     _quant2(single_transfer_cap),
                     _quant2(intraday_account_cap),
@@ -272,14 +332,21 @@ class CustodyWalStore:
                 """
                 UPDATE session_checkpoints
                 SET status = 'STALE_VERSION', updated_at = ?
-                WHERE status = 'OPEN' AND bound_rule_version != ?
+                WHERE status = 'OPEN' AND bound_rule_generation != ?
                 """,
-                (now, next_ver),
+                (now, next_gen),
             )
+            self._invalidate_rule_cache()
             self._conn.commit()
             return self.get_active_rule()
 
     def rollback_rule_version(self, target_version: int) -> RuleVersionSnapshot:
+        """Reactivate a historical rule version under a brand-new, never-reused generation.
+
+        The version number may return to an older value, but the generation
+        boundary always advances, so sessions bound to earlier generations stay
+        stale even when their bound version number matches the rolled-back rule.
+        """
         now = _utc_now()
         with self._lock:
             target = self._conn.execute(
@@ -287,16 +354,24 @@ class CustodyWalStore:
             ).fetchone()
             if target is None:
                 raise WalStoreError("RULE_VERSION_NOT_FOUND", f"Rule version {target_version} does not exist")
+            gen_cur = self._conn.execute(
+                "SELECT COALESCE(MAX(generation), 0) AS max_gen FROM rule_versions"
+            ).fetchone()
+            next_gen = int(gen_cur["max_gen"]) + 1
             self._conn.execute("UPDATE rule_versions SET is_active = 0 WHERE is_active = 1")
-            self._conn.execute("UPDATE rule_versions SET is_active = 1 WHERE version = ?", (target_version,))
+            self._conn.execute(
+                "UPDATE rule_versions SET is_active = 1, generation = ? WHERE version = ?",
+                (next_gen, target_version),
+            )
             self._conn.execute(
                 """
                 UPDATE session_checkpoints
                 SET status = 'STALE_VERSION', updated_at = ?
-                WHERE status = 'OPEN' AND bound_rule_version != ?
+                WHERE status = 'OPEN' AND bound_rule_generation != ?
                 """,
-                (now, target_version),
+                (now, next_gen),
             )
+            self._invalidate_rule_cache()
             self._conn.commit()
             return self.get_active_rule()
 
@@ -367,9 +442,9 @@ class CustodyWalStore:
             self._conn.execute(
                 """
                 INSERT INTO session_checkpoints (
-                    session_id, account_id, bound_rule_version, status,
+                    session_id, account_id, bound_rule_version, bound_rule_generation, status,
                     bytes_consumed, frames_committed, frames_quarantined, segment_count, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     status = excluded.status,
                     bytes_consumed = excluded.bytes_consumed,
@@ -382,6 +457,7 @@ class CustodyWalStore:
                     checkpoint.session_id,
                     checkpoint.account_id,
                     checkpoint.bound_rule_version,
+                    checkpoint.bound_rule_generation,
                     checkpoint.status,
                     checkpoint.bytes_consumed,
                     checkpoint.frames_committed,
@@ -400,10 +476,15 @@ class CustodyWalStore:
             ).fetchone()
             if row is None:
                 return None
+            try:
+                bound_generation = int(row["bound_rule_generation"])
+            except (IndexError, KeyError):
+                bound_generation = 1
             return SessionCheckpoint(
                 session_id=str(row["session_id"]),
                 account_id=str(row["account_id"]),
                 bound_rule_version=int(row["bound_rule_version"]),
+                bound_rule_generation=bound_generation,
                 status=str(row["status"]),
                 bytes_consumed=int(row["bytes_consumed"]),
                 frames_committed=int(row["frames_committed"]),
@@ -463,6 +544,7 @@ class CustodyWalStore:
         bound_rule_version: int,
         expected_revision: int,
         from_locked_reserve: bool = False,
+        bound_rule_generation: int | None = None,
     ) -> tuple[NetSettlementVoucher, CustodyAccountSnapshot]:
         """Atomically execute LOCK/RELEASE/TRANSFER/REVERSAL with optimistic lock and idempotency."""
         net_amount = (principal + fee).quantize(Decimal("0.01"))
@@ -496,9 +578,20 @@ class CustodyWalStore:
                     return self._row_to_voucher(existing, replayed=True), self._row_to_account(acct_row)
 
                 active_rule = self.get_active_rule()
-                if bound_rule_version != active_rule.version:
+                # Authoritative freshness boundary: the rule generation advances on
+                # every publish AND rollback, so equal version numbers after a
+                # rollback can never resurrect a stale session.
+                session_generation = (
+                    bound_rule_generation if bound_rule_generation is not None else active_rule.generation
+                )
+                if bound_rule_version != active_rule.version or session_generation != active_rule.generation:
                     self._conn.rollback()
-                    raise StaleRuleVersionError(bound_rule_version, active_rule.version)
+                    raise StaleRuleVersionError(
+                        bound_rule_version,
+                        active_rule.version,
+                        session_generation=session_generation,
+                        active_generation=active_rule.generation,
+                    )
 
                 acct_row = self._conn.execute(
                     "SELECT * FROM custody_accounts WHERE account_id = ?", (account_id,)
@@ -573,8 +666,9 @@ class CustodyWalStore:
                     INSERT INTO net_vouchers (
                         voucher_id, idem_key, payload_digest, session_id, account_id,
                         cl_ord_id, action, security_code, currency, principal, fee,
-                        net_amount, counterparty, rule_version, account_revision, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        net_amount, counterparty, rule_version, rule_generation,
+                        account_revision, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         voucher_id,
@@ -591,6 +685,7 @@ class CustodyWalStore:
                         _quant2(net_amount),
                         counterparty,
                         bound_rule_version,
+                        active_rule.generation,
                         next_rev,
                         now,
                     ),
@@ -620,17 +715,21 @@ class CustodyWalStore:
         byte_end: int,
         rule_version: int,
         metadata: dict[str, Any] | None = None,
+        rule_generation: int | None = None,
     ) -> QuarantineRecord:
         now = _utc_now()
         record_id = f"QRN-{uuid.uuid4().hex[:12].upper()}"
         meta = dict(metadata or {})
+        if rule_generation is None:
+            rule_generation = self.get_active_rule().generation
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO quarantine_ledger (
                     record_id, session_id, account_id, cl_ord_id, reason_code,
-                    detail, raw_snippet, byte_start, byte_end, rule_version, metadata_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    detail, raw_snippet, byte_start, byte_end, rule_version,
+                    rule_generation, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record_id,
@@ -643,6 +742,7 @@ class CustodyWalStore:
                     byte_start,
                     byte_end,
                     rule_version,
+                    rule_generation,
                     json.dumps(meta, ensure_ascii=False),
                     now,
                 ),
@@ -661,6 +761,7 @@ class CustodyWalStore:
             rule_version=rule_version,
             created_at=now,
             metadata=meta,
+            rule_generation=rule_generation,
         )
 
     def list_vouchers(self, account_id: str | None = None, limit: int = 200) -> list[NetSettlementVoucher]:
@@ -701,6 +802,9 @@ class CustodyWalStore:
                     rule_version=int(r["rule_version"]),
                     created_at=str(r["created_at"]),
                     metadata=json.loads(str(r["metadata_json"])),
+                    rule_generation=(
+                        int(r["rule_generation"]) if "rule_generation" in r.keys() else 1
+                    ),
                 )
                 for r in rows
             ]
@@ -715,6 +819,7 @@ class CustodyWalStore:
             return {
                 "journal_mode": mode,
                 "active_rule_version": active.version,
+                "active_rule_generation": active.generation,
                 "active_rule_label": active.label,
                 "accounts": acct_cnt,
                 "vouchers": vch_cnt,

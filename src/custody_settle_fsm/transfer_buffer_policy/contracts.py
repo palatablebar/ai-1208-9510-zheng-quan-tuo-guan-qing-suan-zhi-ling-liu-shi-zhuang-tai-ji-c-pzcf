@@ -37,6 +37,7 @@ class BufferedTransferEntry:
     session_id: str
     bound_rule_version: int
     frame: ParsedInstructionFrame
+    bound_rule_generation: int = 1
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ class ClearingDispatchEvent:
     quarantine: QuarantineRecord | None = None
     replayed: bool = False
     should_confirm_fsm: bool = False
+    rule_generation: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -66,6 +68,7 @@ class ClearingDispatchEvent:
             "cl_ord_id": self.cl_ord_id,
             "msg_type": self.msg_type,
             "rule_version": self.rule_version,
+            "rule_generation": self.rule_generation,
             "accepted": self.accepted,
             "reason_code": self.reason_code,
             "detail": self.detail,

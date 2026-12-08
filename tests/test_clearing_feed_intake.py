@@ -105,6 +105,28 @@ class TestClearingFeedIntake(unittest.TestCase):
         assert cp is not None
         self.assertEqual(cp.status, "STALE_VERSION")
 
+    def test_fast_path_inflight_quota_trips_same_backpressure_and_releases(self) -> None:
+        self.intake.open_session("ACCT-FP", session_id="S-FP")
+        # Bytes admitted through the copy-free fast path consume the same hard
+        # per-session quota as physical buffered bytes.
+        for _ in range(128):
+            self.intake.account_direct_bytes("S-FP", 1)
+        with self.assertRaises(IntakeBackpressureError) as ctx:
+            self.intake.account_direct_bytes("S-FP", 1)
+        self.assertEqual(ctx.exception.reason_code, "BUFFER_BACKPRESSURE")
+        self.assertEqual(ctx.exception.queued_bytes, 128)
+        # Releasing pipeline capacity makes room again.
+        self.intake.release_inflight_bytes("S-FP", 1)
+        self.intake.account_direct_bytes("S-FP", 1)
+        env = self.intake.get_session("S-FP")
+        assert env is not None
+        self.assertEqual(env.buffered_bytes, 128)
+        # Synchronous release keeps a steady stream from spuriously backpressuring.
+        self.intake.release_inflight_bytes("S-FP", 128)
+        env2 = self.intake.get_session("S-FP")
+        assert env2 is not None
+        self.assertEqual(env2.buffered_bytes, 0)
+
     def test_session_capacity_limit_enforced_and_freed_on_close(self) -> None:
         self.intake.open_session("A1", session_id="S1")
         self.intake.open_session("A2", session_id="S2")
