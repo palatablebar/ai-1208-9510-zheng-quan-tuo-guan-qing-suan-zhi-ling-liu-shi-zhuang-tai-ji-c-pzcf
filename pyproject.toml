@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "custody_settle_fsm"
+version = "1.0.0"
+description = "Streaming custody settlement instruction FSM and headroom transfer buffer arbiter"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+custody-settle-fsm = "custody_settle_fsm.cli:main"

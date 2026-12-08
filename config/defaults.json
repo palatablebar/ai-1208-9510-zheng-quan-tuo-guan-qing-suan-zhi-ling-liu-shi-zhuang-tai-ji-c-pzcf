@@ -1,0 +1,36 @@
+{
+  "service_name": "custody_settle_fsm",
+  "intake": {
+    "max_session_buffer_bytes": 65536,
+    "high_water_ratio": 0.8,
+    "max_active_sessions": 256,
+    "compact_threshold_bytes": 8192
+  },
+  "decoder": {
+    "strip_bom": true,
+    "enable_gb18030_fallback": true,
+    "replacement_char": "\ufffd"
+  },
+  "lexer": {
+    "max_json_nesting_depth": 12,
+    "max_frame_chars": 32768,
+    "max_header_fields": 48
+  },
+  "default_rule_version": {
+    "version": 1,
+    "label": "baseline-intraday-v1",
+    "single_transfer_cap": "5000000.00",
+    "intraday_account_cap": "20000000.00",
+    "fee_bps": "2.50",
+    "small_ticket_direct_limit": "50000.00",
+    "allow_direct_transfer": false,
+    "supported_currencies": ["CNY", "HKD", "USD"]
+  },
+  "buffer_policy": {
+    "max_pending_frames_per_session": 64,
+    "early_emit_types": ["BALANCE_QUERY", "POSITION_INQUIRY", "STATUS_PING"]
+  },
+  "vault": {
+    "max_memory_records_per_session": 256
+  }
+}
